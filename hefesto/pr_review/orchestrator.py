@@ -22,6 +22,11 @@ findings (operational truth, CI parity) are filtered to the set of
 touched files to avoid leaking findings anchored to files the PR does
 not modify.
 
+critical_tests: when a ``.hefesto.yaml`` at the base, the merge-base or the
+head has a ``critical_tests`` section, the result carries a
+``critical_tests`` key (``hefesto.critical_tests.review``); the policy at
+the base commit decides. Without the section the output is unchanged.
+
 Copyright (c) 2025 Narapa LLC, Miami, Florida
 """
 
@@ -35,6 +40,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from hefesto.core.analyzer_engine import AnalyzerEngine
+from hefesto.core.suppressions import apply_suppressions, new_suppressions_in_diff
+from hefesto.critical_tests.review import review_critical_tests
 from hefesto.pr_review.dedup import compute_dedup_key
 from hefesto.pr_review.diff import parse_unified_diff
 
@@ -52,9 +59,24 @@ class PrReviewResult:
     findings: List[Dict[str, Any]]
     strict: bool = False
     diagnostics: Dict[str, Any] = field(default_factory=dict)
+    # Line suppression comments added by this diff (Python files only).
+    new_suppressions: List[Dict[str, Any]] = field(default_factory=list)
+    # The critical_tests guard (``CriticalTestsReview.to_dict``). None, and
+    # left out of ``to_dict``, when no config at the base, the merge-base or
+    # the head has a critical_tests section.
+    critical_tests: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if data["critical_tests"] is None:
+            del data["critical_tests"]
+        return data
+
+    @property
+    def critical_tests_block(self) -> bool:
+        """True when the critical_tests guard fails this run (blocking, not advisory)."""
+        section = self.critical_tests
+        return bool(section and section["blocking"] and not section["advisory"])
 
 
 # ---------------------------------------------------------------- git helpers
@@ -80,11 +102,14 @@ def _git_env() -> Dict[str, str]:
 
 
 def _run_git(args: List[str], cwd: Path) -> str:
+    # A diff can hold bytes that are not UTF-8 (a Latin-1 source file): they
+    # are replaced, which keeps every line, instead of stopping the review.
     result = subprocess.run(
         ["git", *args],
         cwd=str(cwd),
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
         env=_git_env(),
     )
@@ -147,12 +172,15 @@ def run_pr_review(
     head: Optional[str] = None,
     strict: bool = False,
     engine: Optional[AnalyzerEngine] = None,
+    critical_tests_advisory: bool = False,
 ) -> PrReviewResult:
     """Generate a PR review JSON for the diff between ``base`` and ``head``.
 
     ``project_root`` should be the top-level directory of the repo.
     ``engine`` is injectable for tests; when omitted the CLI
     instantiates the standard ``_setup_analyzer_engine``.
+    ``critical_tests_advisory`` is recorded in the critical_tests section; the
+    CLI then reports a blocking result without failing the run.
     """
     project_root = Path(project_root).resolve()
     if base is None or head is None:
@@ -183,6 +211,10 @@ def run_pr_review(
         engine = _build_default_engine()
 
     report = engine.analyze_files(abs_paths, project_root=str(project_root))
+    suppression_warnings = apply_suppressions(report.file_results)
+    new_suppressions = [
+        item.to_dict() for item in new_suppressions_in_diff(diff_text, project_root)
+    ]
 
     findings_json = _filter_and_serialize(
         report,
@@ -190,6 +222,8 @@ def run_pr_review(
         changed_line_map,
         strict,
     )
+
+    critical = review_critical_tests(project_root, base, head)
 
     return PrReviewResult(
         pr_review_version=PR_REVIEW_VERSION,
@@ -202,7 +236,13 @@ def run_pr_review(
             "files_scanned": len(abs_paths),
             "files_in_diff": len(changed_files),
             "raw_issues": len(report.get_all_issues()),
+            "suppressed": len(report.get_suppressed_issues()),
+            "suppression_warnings": suppression_warnings,
         },
+        new_suppressions=new_suppressions,
+        critical_tests=(
+            critical.to_dict(advisory=critical_tests_advisory) if critical is not None else None
+        ),
     )
 
 
@@ -291,11 +331,14 @@ def _relative_path(abs_path: str, project_root: Path) -> str:
 def _build_default_engine() -> AnalyzerEngine:
     """Mirror ``hefesto/cli/main.py::_setup_analyzer_engine`` without the
     CLI-side click logging. Kept thin — any future analyzer registered
-    in the CLI setup should also be registered here."""
+    in the CLI setup should also be registered here (enforced by
+    ``tests/test_pr_review_engine_parity.py``)."""
     from hefesto.analyzers import (
         BestPracticesAnalyzer,
         CodeSmellAnalyzer,
         ComplexityAnalyzer,
+        JsSecurityAnalyzer,
+        NarrowSemanticAnalyzer,
         SecurityAnalyzer,
     )
     from hefesto.analyzers.operational_truth import (
@@ -305,6 +348,7 @@ def _build_default_engine() -> AnalyzerEngine:
         InstallArtifactParityAnalyzer,
         PackagingParityAnalyzer,
     )
+    from hefesto.analyzers.skill_security import SkillSecurityAnalyzer
     from hefesto.security.packs.resource_safety_v1 import ResourceSafetyAnalyzer
 
     engine = AnalyzerEngine(severity_threshold="LOW", verbose=False)
@@ -313,11 +357,14 @@ def _build_default_engine() -> AnalyzerEngine:
     engine.register_analyzer(SecurityAnalyzer())
     engine.register_analyzer(BestPracticesAnalyzer())
     engine.register_analyzer(ResourceSafetyAnalyzer())
+    engine.register_analyzer(NarrowSemanticAnalyzer())
+    engine.register_analyzer(JsSecurityAnalyzer())
     engine.register_project_analyzer(ImportsVsDepsAnalyzer())
     engine.register_project_analyzer(DocsVsEntrypointsAnalyzer())
     engine.register_project_analyzer(PackagingParityAnalyzer())
     engine.register_project_analyzer(InstallArtifactParityAnalyzer())
     engine.register_project_analyzer(CiParityAnalyzer())
+    engine.register_project_analyzer(SkillSecurityAnalyzer())
     return engine
 
 

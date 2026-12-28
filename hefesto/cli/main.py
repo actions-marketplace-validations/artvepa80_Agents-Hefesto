@@ -288,6 +288,24 @@ def _load_project_config(paths, config_path, option_names):
     ),
 )
 @click.option(
+    "--lineage",
+    is_flag=True,
+    help=(
+        "COBOL: add a program lineage section (CALL/LINK/XCTL/SQL/COPY graph) "
+        "to the JSON report. JSON output only; other formats ignore it with a warning."
+    ),
+)
+@click.option(
+    "--experimental",
+    default=None,
+    metavar="NAMES",
+    help=(
+        "Comma-separated experimental features to turn on "
+        "(known: c-cpp, js-security, lang-security, skill-security). "
+        "Off by default; their results are not measured yet."
+    ),
+)
+@click.option(
     "--include-vendored",
     is_flag=True,
     help=(
@@ -342,6 +360,18 @@ def _load_project_config(paths, config_path, option_names):
 )
 @click.option("--enrich-cache-ttl", type=int, default=300, help="Enrichment cache TTL in seconds")
 @click.option("--enrich-cache-max", type=int, default=500, help="Enrichment cache max entries")
+@click.option(
+    "--enrich-min-severity",
+    type=click.Choice(["LOW", "MEDIUM", "HIGH", "CRITICAL"], case_sensitive=False),
+    default="MEDIUM",
+    help="Only enrich findings at or above this severity (default: MEDIUM)",
+)
+@click.option(
+    "--enrich-max-findings",
+    type=click.IntRange(min=0),
+    default=50,
+    help="Enrich at most this many findings per run, highest severity first (default: 50)",
+)
 @_with_project_config
 def analyze(
     paths: Tuple[str, ...],
@@ -357,7 +387,9 @@ def analyze(
     max_issues: Optional[int],
     exclude_types: str,
     copybook_paths: Tuple[str, ...],
+    lineage: bool,
     include_vendored: bool,
+    experimental: Optional[str],
     enable_memory_budget_gate: bool,
     include_third_party: bool,
     include_generated: bool,
@@ -370,6 +402,8 @@ def analyze(
     enrich_timeout: int,
     enrich_cache_ttl: int,
     enrich_cache_max: int,
+    enrich_min_severity: str,
+    enrich_max_findings: int,
 ):
     """
     Analyze code files or directories.
@@ -418,11 +452,21 @@ def analyze(
     )
 
     try:
-        engine = _setup_analyzer_engine(severity, quiet, json_mode, scope_config, enrich_config)
+        engine = _setup_analyzer_engine(
+            severity,
+            quiet,
+            json_mode,
+            scope_config,
+            enrich_config,
+            enrich_min_severity=enrich_min_severity.upper(),
+            enrich_max_findings=enrich_max_findings,
+        )
         if not engine:
             _exit(1)
         if copybook_paths and hasattr(engine, "set_copybook_paths"):
             engine.set_copybook_paths(list(copybook_paths))
+        _enable_lineage(engine, lineage, output)
+        _enable_experimental(engine, experimental)
         if include_vendored and hasattr(engine, "set_include_vendored"):
             engine.set_include_vendored(True)
 
@@ -444,8 +488,11 @@ def analyze(
 
         _run_ml_analysis(all_file_results, source_cache, quiet, json_mode)
         _run_format_check(format_check, all_file_results, source_cache, quiet, json_mode)
+        suppression_warnings = _apply_line_suppressions(all_file_results, source_cache)
 
         meta = engine._build_meta() if hasattr(engine, "_build_meta") else {}
+        if suppression_warnings:
+            meta["suppression_warnings"] = suppression_warnings
         if budget_result is not None:
             meta["dynamic_budget_results"] = budget_result.to_dict()
 
@@ -457,6 +504,7 @@ def analyze(
             save_html,
             meta=meta,
         )
+        combined_report.lineage = _lineage_section(engine)
 
         _print_report(combined_report, output, save_html, quiet, max_issues)
         if sarif_file:
@@ -560,8 +608,8 @@ def check():
     # Check Python version
     py_version = sys.version_info
     click.echo(f"Python: {py_version.major}.{py_version.minor}.{py_version.micro}")
-    if py_version < (3, 10):
-        click.echo("   [ERROR] Python 3.10+ required", err=True)
+    if py_version < (3, 11):
+        click.echo("   [ERROR] Python 3.11+ required", err=True)
     else:
         click.echo("   [OK] Version OK")
 
@@ -757,7 +805,30 @@ def check_test_contradictions(test_directory: str):
     default=None,
     help="PR number to post to when --post is used; auto-detected via gh if omitted",
 )
-def pr_review(project_root, base, head, strict, post, repo, pr):
+@click.option(
+    "--fail-on-new-suppressions",
+    is_flag=True,
+    help="Exit 1 when the diff adds a `# hefesto: ignore[TYPE] reason` comment",
+)
+@click.option(
+    "--critical-tests-advisory",
+    is_flag=True,
+    help=(
+        "Report critical_tests results without failing the run, even when a"
+        " `block` entry is affected"
+    ),
+)
+def pr_review(
+    project_root,
+    base,
+    head,
+    strict,
+    post,
+    repo,
+    pr,
+    fail_on_new_suppressions,
+    critical_tests_advisory,
+):
     """Generate a Hefesto PR review for the current diff.
 
     Default output is JSON on stdout, suitable for piping into the
@@ -766,6 +837,11 @@ def pr_review(project_root, base, head, strict, post, repo, pr):
     (convenience mode for small repos; use the workflow template in
     production so reruns don't duplicate comments).
 
+    With a `critical_tests` section in `.hefesto.yaml` (read from the base
+    commit), the JSON gains a `critical_tests` key and the run exits 1 when a
+    `block` entry's test is deleted, skipped or emptied, or the policy is
+    weakened; `--critical-tests-advisory` reports without failing.
+
     Examples:
         hefesto pr-review                                  # JSON to stdout
         hefesto pr-review --strict                         # file-level findings too
@@ -773,26 +849,44 @@ def pr_review(project_root, base, head, strict, post, repo, pr):
         hefesto pr-review --post --pr 42 --repo owner/name # convenience post
     """
     import json
+
+    result = _run_pr_review(project_root, base, head, strict, critical_tests_advisory)
+    if result is None:
+        _exit(1)
+        return
+
+    _echo_new_suppressions(result.new_suppressions)
+    _echo_critical_tests(result.critical_tests)
+    if not post:
+        click.echo(json.dumps(result.to_dict(), indent=2))
+    elif not _post_pr_review(result, project_root, repo, pr):
+        _exit(1)
+        return
+    if _pr_review_gate_failed(result, fail_on_new_suppressions):
+        _exit(1)
+
+
+def _run_pr_review(project_root, base, head, strict, critical_tests_advisory):
+    """Run the review; None, with git's error on stderr, when a git step fails."""
     from pathlib import Path
 
     from hefesto.pr_review.orchestrator import run_pr_review
 
     try:
-        result = run_pr_review(
+        return run_pr_review(
             Path(project_root),
             base=base,
             head=head,
             strict=strict,
+            critical_tests_advisory=critical_tests_advisory,
         )
     except RuntimeError as exc:
         click.echo(f"hefesto pr-review: {exc}", err=True)
-        _exit(1)
-        return
+        return None
 
-    if not post:
-        click.echo(json.dumps(result.to_dict(), indent=2))
-        return
 
+def _post_pr_review(result, project_root, repo, pr):
+    """Post the findings through ``gh`` (``--post``); False when the run must exit 1."""
     from hefesto.pr_review.post import detect_repo_and_pr, post_findings
 
     if repo is None or pr is None:
@@ -806,16 +900,14 @@ def pr_review(project_root, base, head, strict, post, repo, pr):
             "(or must be detectable via gh)",
             err=True,
         )
-        _exit(1)
-        return
+        return False
 
     if not result.head_sha:
         click.echo(
             "hefesto pr-review --post: could not resolve head SHA for commit_id",
             err=True,
         )
-        _exit(1)
-        return
+        return False
 
     counters = post_findings(
         repo=repo,
@@ -827,8 +919,14 @@ def pr_review(project_root, base, head, strict, post, repo, pr):
         f"Posted {counters['posted']} comment(s) "
         f"({counters['failed']} failed, {counters['skipped_no_hunk']} skipped)"
     )
-    if counters["failed"] > 0:
-        _exit(1)
+    return counters["failed"] == 0
+
+
+def _pr_review_gate_failed(result, fail_on_new_suppressions):
+    """True when new suppressions (with the flag) or the critical_tests guard fail the run."""
+    if fail_on_new_suppressions and result.new_suppressions:
+        return True
+    return result.critical_tests_block
 
 
 @cli.command()
@@ -938,13 +1036,8 @@ def _is_hefesto_repo(repo_root) -> bool:
         text = pyproject.read_text(encoding="utf-8")
     except OSError:
         return False
-    try:
-        import tomllib
-    except ModuleNotFoundError:  # Python 3.10: read the [project] table by hand
-        import re
+    import tomllib
 
-        section = re.search(r"^\[project\]\s*$(.*?)(?=^\[|\Z)", text, re.M | re.S)
-        return bool(section and re.search(r'^name\s*=\s*"hefesto-ai"\s*$', section.group(1), re.M))
     try:
         return bool(tomllib.loads(text).get("project", {}).get("name") == "hefesto-ai")
     except Exception:
@@ -953,17 +1046,17 @@ def _is_hefesto_repo(repo_root) -> bool:
 
 @cli.group()
 def telemetry_cmd() -> None:
-    """Anonymous usage telemetry (on by default)."""
+    """Pseudonymous usage telemetry (on by default)."""
 
 
 @telemetry_cmd.command("disable")
 def telemetry_disable() -> None:
-    """Stop anonymous usage telemetry on this machine."""
+    """Stop pseudonymous usage telemetry on this machine."""
     from hefesto.telemetry.client import disable
 
     disable()
     click.echo(
-        "Anonymous telemetry is off on this machine. "
+        "Pseudonymous telemetry is off on this machine. "
         "Turn it back on by deleting ~/.hefesto/telemetry_disabled."
     )
 
@@ -1035,7 +1128,7 @@ def _install_hook(repo_root, hook_name, force, use_repo_templates, hooks_dir) ->
             if dest_hook.read_bytes() == content:
                 click.echo(f"{hook_name}: already up to date.")
                 return "current"
-        except Exception:
+        except OSError:
             pass
         click.echo(f"{hook_name}: already exists at {dest_hook}. Use --force to overwrite.")
         return "skipped"
@@ -1083,11 +1176,55 @@ def _mount_iris_ingest(app):
         pass  # IRIS not installed — skip silently
 
 
-def _setup_analyzer_engine(severity, quiet, json_mode=False, scope_config=None, enrich_config=None):
+def _enable_experimental(engine, experimental: Optional[str]) -> None:
+    """``--experimental``: unknown names exit 2; graduated names only warn."""
+    from hefesto.core.experimental import ExperimentalError, parse
+
+    try:
+        enabled, warnings = parse(experimental)
+    except ExperimentalError as exc:
+        click.echo(f"Error: --experimental: {exc}", err=True)
+        _exit(2)
+        return
+    for text in warnings:
+        click.echo(f"Warning: --experimental: {text}", err=True)
+    engine.experimental = enabled
+
+
+def _enable_lineage(engine, lineage: bool, output: str) -> None:
+    """``--lineage``: JSON only; with another --output it warns and is ignored."""
+    if not lineage:
+        return
+    if output != "json":
+        click.echo(
+            f"Warning: --lineage is JSON-only; ignored with --output {output}.",
+            err=True,
+        )
+        return
+    engine.collect_lineage = True
+
+
+def _lineage_section(engine):
+    """The ``lineage`` JSON section; None unless ``--lineage`` enabled it on the engine."""
+    if not getattr(engine, "collect_lineage", False):
+        return None
+    return engine.cobol_lineage()
+
+
+def _setup_analyzer_engine(
+    severity,
+    quiet,
+    json_mode=False,
+    scope_config=None,
+    enrich_config=None,
+    enrich_min_severity="MEDIUM",
+    enrich_max_findings=50,
+):
     from hefesto.analyzers import (
         BestPracticesAnalyzer,
         CodeSmellAnalyzer,
         ComplexityAnalyzer,
+        JsSecurityAnalyzer,
         NarrowSemanticAnalyzer,
         SecurityAnalyzer,
     )
@@ -1108,6 +1245,8 @@ def _setup_analyzer_engine(severity, quiet, json_mode=False, scope_config=None, 
             scope_config=scope_config,
             enrich_config=enrich_config,
             quiet=quiet,
+            enrich_min_severity=enrich_min_severity,
+            enrich_max_findings=enrich_max_findings,
         )
 
         # Register all analyzers
@@ -1124,6 +1263,9 @@ def _setup_analyzer_engine(severity, quiet, json_mode=False, scope_config=None, 
         # Phase 4: Narrow Semantic checks (Python-only)
         engine.register_analyzer(NarrowSemanticAnalyzer())
 
+        # Experimental JavaScript and TypeScript rules (off unless js-security).
+        engine.register_analyzer(JsSecurityAnalyzer())
+
         # Phase 1a: Operational Truth (project-level analyzers)
         # Phase 1b: CiParityAnalyzer adapts validators/ci_parity into the pipeline
         from hefesto.analyzers.operational_truth import (
@@ -1139,6 +1281,11 @@ def _setup_analyzer_engine(severity, quiet, json_mode=False, scope_config=None, 
         engine.register_project_analyzer(PackagingParityAnalyzer())
         engine.register_project_analyzer(InstallArtifactParityAnalyzer())
         engine.register_project_analyzer(CiParityAnalyzer())
+
+        # Experimental agent skill rules (off unless skill-security).
+        from hefesto.analyzers.skill_security import SkillSecurityAnalyzer
+
+        engine.register_project_analyzer(SkillSecurityAnalyzer())
 
         return engine
     except Exception as e:
@@ -1162,6 +1309,29 @@ def _not_analyzed_hint(engine, before: int) -> str:
     return f"; {failed} file(s) could not be analyzed" if failed > 0 else ""
 
 
+def _zero_files_cause(engine, before: int) -> str:
+    """Why the last path analyzed nothing: a missing grammar, else the generic cause."""
+    entries = getattr(engine, "_not_analyzed", [])[before:]
+    grammars = sorted(
+        {e.get("grammar") for e in entries if e.get("reason") == "grammar_unavailable"}
+    )
+    if grammars:
+        return (
+            f"tree-sitter grammar could not be loaded for {', '.join(grammars)};"
+            " offline, or an empty or damaged grammar cache?"
+        )
+    return "no supported source files, or every file was excluded"
+
+
+def _missing_parser_hint(engine, before: int) -> str:
+    """'; parser unavailable for X (pip install ...)' when the last path hit one."""
+    failures = getattr(engine, "_parser_failures", [])[before:]
+    langs = sorted({f["language"] for f in failures if f.get("category") == "parser_unavailable"})
+    if not langs:
+        return ""
+    return f'; parser unavailable for {", ".join(langs)} (pip install "hefesto-ai[multilang]")'
+
+
 def _run_analysis_loop(engine, paths_list, exclude_patterns):
     all_file_results = []
     total_loc = 0
@@ -1174,6 +1344,7 @@ def _run_analysis_loop(engine, paths_list, exclude_patterns):
     for path in paths_list:
         vendored_before = _vendored_skipped_count(engine)
         failed_before = len(getattr(engine, "_not_analyzed", []))
+        parser_before = len(getattr(engine, "_parser_failures", []))
         report = engine.analyze_path(path, exclude_patterns)
         if not report.file_results:
             # Always on stderr, even with --quiet: an empty run is never a pass.
@@ -1183,9 +1354,10 @@ def _run_analysis_loop(engine, paths_list, exclude_patterns):
                 noun = "file" if vendored == 1 else "files"
                 hint = f"; {vendored} {noun} skipped as vendored (use --include-vendored)"
             hint += _not_analyzed_hint(engine, failed_before)
+            hint += _missing_parser_hint(engine, parser_before)
             click.echo(
                 f"Warning: no files were analyzed in {path} "
-                f"(no supported source files, or every file was excluded){hint}",
+                f"({_zero_files_cause(engine, failed_before)}){hint}",
                 err=True,
             )
         all_file_results.extend(report.file_results)
@@ -1194,6 +1366,103 @@ def _run_analysis_loop(engine, paths_list, exclude_patterns):
 
     source_cache = getattr(engine, "source_cache", {})
     return all_file_results, total_loc, total_duration, source_cache
+
+
+def _echo_new_suppressions(new_suppressions):
+    """List suppression comments a diff adds, on stderr (stdout stays JSON)."""
+    if not new_suppressions:
+        return
+    click.echo(f"New line suppressions ({len(new_suppressions)}):", err=True)
+    for item in new_suppressions:
+        types = ", ".join(item.get("types") or [])
+        problem = f" (malformed: {item['problem']})" if item.get("problem") else ""
+        click.echo(f"  {item['file']}:{item['line']} [{types}] {item['reason']}{problem}", err=True)
+
+
+def _critical_tests_lines(section):
+    """One stderr line per critical_tests finding, policy change and error."""
+    lines = []
+    for item in section["findings"]:
+        tag = "BLOCK" if item["blocks"] else "warn"
+        entries = ", ".join(entry["id"] for entry in item["entries"])
+        lines.append(f"  {tag:<5} {item['nodeid']} {item['rule_id']} [{entries}]: {item['detail']}")
+    for item in section["policy_changes"]:
+        tag = (
+            "BLOCK"
+            if item["blocks"]
+            else ("info" if item["rule_id"].endswith("MIGRATED") else "warn")
+        )
+        entry = item["entry_id"] or "-"
+        lines.append(f"  {tag:<5} {item['rule_id']} {item['kind']} [{entry}]: {item['detail']}")
+    for item in section["errors"]:
+        tag = "BLOCK" if item["blocks"] else "error"
+        lines.append(f"  {tag:<5} {item['path'] or '-'} ({item['side']}): {item['message']}")
+    return lines
+
+
+_CRITICAL_TESTS_COUNTS = (
+    ("findings", "finding"),
+    ("policy_changes", "policy change"),
+    ("errors", "error"),
+)
+
+
+def _critical_tests_header(section):
+    if not section["enforced"]:
+        reason = section["notes"][0] if section["notes"] else "the base policy cannot be read"
+        return f"Critical tests: not enforced ({reason})"
+    parts = [
+        f"{len(section[key])} {word}" + ("" if len(section[key]) == 1 else "s")
+        for key, word in _CRITICAL_TESTS_COUNTS
+        if section[key]
+    ]
+    where = f"{section['policy_path']} at {section['policy_ref'][:12]}"
+    return f"Critical tests ({where}): {', '.join(parts) or 'no changes'}"
+
+
+def _critical_tests_footer(section):
+    if not section["blocking"]:
+        return None
+    if section["advisory"]:
+        return "Critical tests: would block; --critical-tests-advisory keeps the exit code"
+    return "Critical tests: blocking (exit 1)"
+
+
+def _one_line(text):
+    """``text`` with control characters escaped, so a value cannot start a log line.
+
+    A head config's error text reaches stderr; a raw newline there could start
+    a line that CI reads as a command (``::error::`` on GitHub Actions).
+    """
+    if text.isprintable():
+        return text
+    return "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape", "backslashreplace").decode("ascii")
+        for ch in text
+    )
+
+
+def _echo_critical_tests(section):
+    """Summarize the critical_tests guard on stderr (stdout stays JSON)."""
+    if section is None:
+        return
+    footer = _critical_tests_footer(section)
+    lines = [_critical_tests_header(section), *_critical_tests_lines(section)]
+    for line in lines + ([footer] if footer else []):
+        click.echo(_one_line(line), err=True)
+
+
+def _apply_line_suppressions(all_file_results, source_cache):
+    """Apply ``# hefesto: ignore[TYPE] reason`` (Python files) after analysis.
+
+    Warnings for ignored directives always go to stderr, even with --quiet.
+    """
+    from hefesto.core.suppressions import apply_suppressions
+
+    warnings = apply_suppressions(all_file_results, source_cache)
+    for item in warnings:
+        click.echo(f"Warning: {item['file']}:{item['line']}: {item['message']}", err=True)
+    return warnings
 
 
 def _run_ml_analysis(all_file_results, source_cache, quiet, json_mode):
@@ -1288,6 +1557,7 @@ def _generate_report(all_file_results, total_loc, total_duration, output, save_h
         low_issues=sum(1 for i in all_issues if i.severity.value == "LOW"),
         total_loc=total_loc,
         duration_seconds=total_duration,
+        suppressed_issues=sum(len(r.suppressed_issues) for r in all_file_results),
     )
 
     combined_report = AnalysisReport(

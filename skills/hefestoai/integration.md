@@ -6,7 +6,7 @@
 pip install hefesto-ai
 ```
 
-Requires Python >= 3.10. Installs the `hefesto` CLI.
+Requires Python >= 3.11. Installs the `hefesto` CLI.
 
 ## Pre-Commit Hook
 
@@ -17,7 +17,7 @@ hefesto install-hooks         # install into the git hooks directory
 hefesto install-hooks --force # overwrite existing hooks
 ```
 
-In your own project this installs the hooks shipped with the package. Pre-commit analyzes the staged files (`--fail-on HIGH`; the working-tree copy, not the index) and pre-push analyzes the repository (`--fail-on CRITICAL`). Both call the Python that ran `install-hooks` (`python -m hefesto`), fall back to `hefesto` on PATH, and fail if neither is found. Hooks go to `git rev-parse --git-path hooks`. If `core.hooksPath` is set, nothing is written and the command exits 1. The contributor hooks in `scripts/git-hooks/` are used only in a clone of this repository (root `pyproject.toml` with `name = "hefesto-ai"`).
+In your own project this installs the hooks shipped with the package. Pre-commit analyzes the staged files (`--fail-on HIGH`; the staged index content, not the working tree) and pre-push analyzes the repository (`--fail-on CRITICAL`). Both call the Python that ran `install-hooks` (`python -m hefesto`), fall back to `hefesto` on PATH, and fail if neither is found. Hooks go to `git rev-parse --git-path hooks`. If `core.hooksPath` is set, nothing is written and the command exits 1. The contributor hooks in `scripts/git-hooks/` are used only in a clone of this repository (root `pyproject.toml` with `name = "hefesto-ai"`).
 
 ### Bypass
 
@@ -46,7 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: artvepa80/Agents-Hefesto@v4   # or an exact release, e.g. @v4.20.4
+      - uses: artvepa80/Agents-Hefesto@v4   # or an exact release, e.g. @v4.22.0
         with:
           target: '.'
           fail_on: 'CRITICAL'
@@ -62,7 +62,7 @@ jobs:
 | fail_on | CRITICAL | Gate severity threshold |
 | min_severity | LOW | Minimum severity to report (CRITICAL, HIGH, MEDIUM, LOW; INFO is treated as LOW) |
 | format | text | Output format: text, json, html, sarif |
-| telemetry | 0 | Opt-in anonymous telemetry: only `1`/`true` sends the per-run ping; anything else sends nothing |
+| telemetry | 0 | Opt-in telemetry (anonymous Action ping, pseudonymous CLI events): only `1`/`true` sends the per-run ping; anything else sends nothing |
 
 ### As a pip Install Step
 
@@ -82,12 +82,6 @@ jobs:
 ## MCP Server (Claude Code / Cursor)
 
 HefestoAI is registered as an MCP server for AI code editors.
-
-### Install via Smithery
-
-```bash
-npx @smithery/cli@latest mcp add artvepa80/hefestoai
-```
 
 ### Manual Configuration
 
@@ -116,6 +110,8 @@ The MCP `analyze` tool (and `POST /api/analyze`) runs the open-source engine (`h
 
 The hosted MCP server is closed-source and operated by Narapa LLC. `server.json` keeps `repository` on this public repository because it contains the open-source `hefesto-ai` engine that `analyze` runs.
 
+Local stdio alternative: `uvx hefesto-mcp` (`HEFESTO_MCP_ROOT` required); see [docs/local-mcp.md](../../docs/local-mcp.md).
+
 ### Available MCP Endpoints
 
 | Endpoint | Protocol | Purpose |
@@ -130,7 +126,6 @@ The hosted MCP server is closed-source and operated by Narapa LLC. `server.json`
 ### Registry IDs
 
 - Official MCP Registry: `io.github.artvepa80/hefestoai`
-- Smithery: `artvepa80/hefestoai`
 
 ## Claude Code Feedback Loop
 
